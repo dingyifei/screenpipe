@@ -1165,8 +1165,9 @@ mod speaker_reassignment_tests {
             .expect("merged name-only speaker must adopt centroid");
         assert!((alice_centroid.2[0] - 1.0).abs() < 1e-5);
 
-        // 2. Merging a second embedded cluster blends both centroids, L2-normalizes,
-        // and sums embedding_count.
+        // 2. Fork (patch 20, a clean merge): a kept speaker that already has a
+        // voice keeps its centroid; an unlike voice merged into it is not
+        // blended in and its sample is dropped. Upstream blends here (#8067).
         let mut emb_b = vec![0.0f32; 512];
         emb_b[1] = 1.0;
         let cluster_b = db.insert_speaker(&emb_b).await.unwrap();
@@ -1176,25 +1177,19 @@ mod speaker_reassignment_tests {
             .unwrap();
 
         let centroids = db.get_all_speakers_with_centroids(10).await.unwrap();
-        let blended = centroids
+        let kept = centroids
             .iter()
             .find(|(id, _, _)| *id == named_only.id)
-            .expect("blended speaker must retain centroid");
-        let inv_sqrt2 = std::f32::consts::FRAC_1_SQRT_2;
-        assert!((blended.2[0] - inv_sqrt2).abs() < 1e-5);
-        assert!((blended.2[1] - inv_sqrt2).abs() < 1e-5);
-        let norm: f32 = blended.2.iter().map(|v| v * v).sum::<f32>().sqrt();
-        assert!(
-            (norm - 1.0).abs() < 1e-4,
-            "blended centroid must be unit norm"
-        );
+            .expect("kept speaker must retain centroid");
+        assert!((kept.2[0] - 1.0).abs() < 1e-5);
+        assert!(kept.2[1].abs() < 1e-5, "an unlike voice is not blended in");
 
         let count: i64 = sqlx::query_scalar("SELECT embedding_count FROM speakers WHERE id = ?1")
             .bind(named_only.id)
             .fetch_one(&db.pool)
             .await
             .unwrap();
-        assert_eq!(count, 2);
+        assert_eq!(count, 1);
 
         // 3. Merging a speaker with an opposing vector (would cancel to zero norm)
         // must preserve the existing valid target centroid instead of storing zeros.
