@@ -12,7 +12,8 @@ extract: every audio chunk of the session's device placed at its own start time
 (start, end, text, stored speaker) in data/own/draft/s<id>.json.
 
 label: one row per segment with a play button and a speaker box prefilled with
-the stored speaker. Saved to data/own/labels/s<id>.json on every change.
+the stored speaker. Saved to data/own/labels/s<id>.json on every change. Only
+rows you confirm (Enter, a name chip, or an edit) go into the reference.
 A row labelled "-" (not speech, or more than one voice) is left out of the reference.
 """
 from __future__ import annotations
@@ -20,8 +21,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,6 +43,22 @@ def token() -> str:
 
 
 def sql(query: str) -> list[dict]:
+    """Through the recorder's API; with the recorder stopped, straight from the
+    index file, read-only (the hybrid layout names it in storage.json)."""
+    try:
+        return api_sql(query)
+    except (urllib.error.URLError, ConnectionError):
+        root = Path.home() / ".screenpipe"
+        index = root / json.loads((root / "storage.json").read_text())["index"]
+        con = sqlite3.connect(f"file:{index}?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        try:
+            return [dict(r) for r in con.execute(query)]
+        finally:
+            con.close()
+
+
+def api_sql(query: str) -> list[dict]:
     req = urllib.request.Request(
         "http://127.0.0.1:3030/raw_sql",
         data=json.dumps({"query": query}).encode(),
@@ -130,7 +149,7 @@ const M=new URLSearchParams(location.search).get('m');document.getElementById('m
 let D,L={},stopAt=0,cur=-1;const au=document.getElementById('au');au.src='/audio?m='+M;
 const fmt=s=>{s=Math.max(0,s);const m=Math.floor(s/60);return m+':'+String(Math.floor(s%60)).padStart(2,'0')};
 async function load(){D=await (await fetch('/draft?m='+M)).json();L=await (await fetch('/labels?m='+M)).json();
- const f=L._from??0,t=L._to??Math.min(15,D.seconds/60);from.value=f;to.value=t;info.textContent=D.device+' · '+(D.seconds/60).toFixed(1)+' min · '+D.segments.length+' segments';render()}
+ const f=L._from??0,t=L._to??Math.min(10,D.seconds/60);from.value=f;to.value=t;info.textContent=D.device+' · '+(D.seconds/60).toFixed(1)+' min · '+D.segments.length+' segments';render()}
 function names(){const c={};for(const[k,v]of Object.entries(L))if(!k.startsWith('_'))c[v]=(c[v]||0)+1;return Object.keys(c).sort((a,b)=>c[b]-c[a])}
 function chips(){const el=document.getElementById('chips');el.replaceChildren(...names().map(n=>{const b=document.createElement('button');b.textContent=n;b.onclick=()=>{if(cur>=0)set(cur,n,true)};return b}))}
 function render(){const f=+from.value*60,t=+to.value*60,box=document.getElementById('rows');box.replaceChildren();
@@ -216,7 +235,8 @@ def rttm(meeting: int) -> None:
     for i, s in enumerate(meta["segments"]):
         if s["end"] < f or s["start"] > t:
             continue
-        who = lab.get(str(i), s["draft"]).strip()
+        # Only rows you confirmed: an untouched draft would score today's labels against themselves.
+        who = lab.get(str(i), "").strip()
         if who in ("-", "?", ""):
             skipped += 1
             continue
