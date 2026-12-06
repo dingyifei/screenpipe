@@ -5,12 +5,62 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use screenpipe_core::find_ffmpeg_path;
-use std::io::Write;
+use std::borrow::Cow;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
+use std::time::{Duration, Instant};
 use tracing::debug;
 use tracing::error;
+use tracing::warn;
+
+/// Fixed part of the limit on one encode; the chunk's own duration is added
+/// to it. A 30 s chunk encodes in well under a second, so a stuck ffmpeg is
+/// the only thing that reaches it.
+const ENCODE_TIMEOUT_BASE: Duration = Duration::from_secs(60);
+
+/// How long one encode of `bytes` of f32 PCM may take before ffmpeg is
+/// killed: the base plus the audio's own duration.
+fn encode_timeout(bytes: usize, sample_rate: u32, channels: u16) -> Duration {
+    let per_second = 4 * u64::from(sample_rate.max(1)) * u64::from(channels.max(1));
+    ENCODE_TIMEOUT_BASE + Duration::from_secs(bytes as u64 / per_second)
+}
+
+/// Captured PCM ready for the AAC encoder: every sample finite and inside
+/// [-1, 1]. ffmpeg's native AAC encoder (seen on 9.1) loops forever on a chunk
+/// of normal audio with a few samples of 1e7 or more, which its NaN/Inf check
+/// does not catch; NaN and Inf themselves make it fail the chunk. Borrows
+/// when nothing is out of range.
+fn sanitize_pcm(audio: &[f32]) -> Cow<'_, [f32]> {
+    let in_range = |x: f32| x.is_finite() && (-1.0..=1.0).contains(&x);
+    if audio.iter().all(|&x| in_range(x)) {
+        return Cow::Borrowed(audio);
+    }
+    let mut peak = 0.0f32;
+    let mut count = 0usize;
+    let cleaned = audio
+        .iter()
+        .map(|&x| {
+            if in_range(x) {
+                return x;
+            }
+            count += 1;
+            if x.is_finite() {
+                peak = peak.max(x.abs());
+                x.clamp(-1.0, 1.0)
+            } else {
+                peak = f32::INFINITY;
+                0.0
+            }
+        })
+        .collect();
+    warn!(
+        "audio chunk had {count} of {} samples outside [-1, 1] (peak {peak:e}); clamped before encoding",
+        audio.len()
+    );
+    Cow::Owned(cleaned)
+}
 
 fn encode_single_audio(
     data: &[u8],
@@ -107,7 +157,8 @@ fn encode_single_audio_inner(
         .spawn()
         .map_err(|e| anyhow::anyhow!("Failed to spawn FFmpeg process: {e}"))?;
     debug!("FFmpeg process spawned");
-    let output = pipe_and_wait(ffmpeg, data)?;
+    let timeout = encode_timeout(data.len(), sample_rate, channels);
+    let output = pipe_and_wait(ffmpeg, data, timeout)?;
     let status = output.status;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -128,41 +179,97 @@ fn encode_single_audio_inner(
     Ok(())
 }
 
-/// Write `data` to the child's stdin and wait for it. Guarantees the child is
-/// reaped on every path — `std::process::Child::drop` does not wait, so an
-/// early `?` here would leave a zombie behind (one per failed chunk when
-/// ffmpeg dies on startup and the write hits EPIPE). On error the child is
-/// killed first: in the EPIPE case it is already dead, and otherwise the
-/// chunk is being discarded anyway and a bare wait() could block on a hung
-/// ffmpeg.
+/// Write `data` to the child's stdin and wait for it, for at most `timeout`.
+/// Guarantees the child is reaped on every path — `std::process::Child::drop`
+/// does not wait, so an early return would leave a zombie behind (one per
+/// failed chunk when ffmpeg dies on startup and the write hits EPIPE), and
+/// after a restart a still-running ffmpeg is orphaned to launchd. On error the
+/// child is killed first: in the EPIPE case it is already dead, and otherwise
+/// the chunk is being discarded anyway.
+///
+/// The deadline covers the write as well as the wait: a stuck encoder stops
+/// reading, the pipe fills, and `write_all` blocks. So the write and the two
+/// output reads run on their own threads while this one polls the child, and
+/// killing it on the deadline ends all three.
 fn pipe_and_wait(
     mut child: std::process::Child,
     data: &[u8],
+    timeout: Duration,
 ) -> anyhow::Result<std::process::Output> {
-    let mut stdin = match child.stdin.take() {
-        Some(stdin) => stdin,
-        None => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(anyhow::anyhow!("Failed to open FFmpeg stdin"));
-        }
-    };
-
-    if let Err(e) = stdin.write_all(data) {
-        drop(stdin);
+    fn fail(child: &mut std::process::Child, error: anyhow::Error) -> anyhow::Error {
         let _ = child.kill();
         let _ = child.wait();
-        return Err(anyhow::anyhow!(
-            "failed to write audio to ffmpeg stdin: {e}"
-        ));
+        error
+    }
+    fn drain(pipe: Option<impl Read>) -> Vec<u8> {
+        let mut buf = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
     }
 
-    debug!("Dropping stdin");
-    drop(stdin);
-    debug!("Waiting for FFmpeg process to exit");
-    child
-        .wait_with_output()
-        .map_err(|e| anyhow::anyhow!("FFmpeg wait failed: {e}"))
+    let Some(mut stdin) = child.stdin.take() else {
+        return Err(fail(
+            &mut child,
+            anyhow::anyhow!("Failed to open FFmpeg stdin"),
+        ));
+    };
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let deadline = Instant::now() + timeout;
+
+    std::thread::scope(|scope| {
+        let mut writer = Some(scope.spawn(move || {
+            let result = stdin.write_all(data);
+            debug!("Dropping stdin");
+            drop(stdin);
+            result
+        }));
+        let stdout = scope.spawn(move || drain(stdout));
+        let stderr = scope.spawn(move || drain(stderr));
+        let mut write_result = None;
+
+        debug!("Waiting for FFmpeg process to exit");
+        let status = loop {
+            if writer.as_ref().is_some_and(|w| w.is_finished()) {
+                let result = writer.take().map(|w| w.join());
+                if let Some(Ok(Err(e))) = &result {
+                    let message = format!("failed to write audio to ffmpeg stdin: {e}");
+                    break Err(fail(&mut child, anyhow::anyhow!(message)));
+                }
+                write_result = result;
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if Instant::now() >= deadline => {
+                    break Err(fail(
+                        &mut child,
+                        anyhow::anyhow!("ffmpeg did not finish within {timeout:?}; killed it"),
+                    ));
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(e) => break Err(fail(&mut child, anyhow::anyhow!("FFmpeg wait failed: {e}"))),
+            }
+        };
+
+        // The child is reaped now, so its pipe ends are closed and these return.
+        let write_result = write_result.or_else(|| writer.take().map(|w| w.join()));
+        let stdout = stdout.join().unwrap_or_default();
+        let stderr = stderr.join().unwrap_or_default();
+        let status = status?;
+        match write_result {
+            Some(Ok(Err(e))) => Err(anyhow::anyhow!(
+                "failed to write audio to ffmpeg stdin: {e}"
+            )),
+            Some(Err(_)) => Err(anyhow::anyhow!("ffmpeg stdin writer panicked")),
+            _ => Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            }),
+        }
+    })
 }
 
 pub fn get_new_file_path_with_timestamp(
@@ -221,7 +328,8 @@ pub fn write_audio_to_new_file(
     capture_time: Option<DateTime<Utc>>,
 ) -> Result<String> {
     let path = reserve_new_file_path_with_timestamp(device, output_path, capture_time)?;
-    let result = encode_single_audio(bytemuck::cast_slice(audio), sample_rate, 1, &path, true);
+    let audio = sanitize_pcm(audio);
+    let result = encode_single_audio(bytemuck::cast_slice(&audio), sample_rate, 1, &path, true);
     if let Err(error) = result {
         let _ = std::fs::remove_file(&path);
         return Err(error);
@@ -285,8 +393,9 @@ pub fn write_audio_to_file(
 ) -> Result<()> {
     // Run FFmpeg in a separate task
     if !skip_encoding {
+        let audio = sanitize_pcm(audio);
         encode_single_audio(
-            bytemuck::cast_slice(audio),
+            bytemuck::cast_slice(&audio),
             sample_rate,
             1,
             &PathBuf::from(path),
@@ -420,6 +529,7 @@ mod path_tests {
 mod process_tests {
     use super::pipe_and_wait;
     use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
 
     fn assert_reaped(pid: i32) {
         // waitpid returning ECHILD proves the child was already reaped by
@@ -449,7 +559,7 @@ mod process_tests {
         let pid = child.id() as i32;
 
         let data = vec![0u8; 4 * 1024 * 1024];
-        let result = pipe_and_wait(child, &data);
+        let result = pipe_and_wait(child, &data, Duration::from_secs(30));
 
         assert!(result.is_err());
         assert_reaped(pid);
@@ -465,10 +575,141 @@ mod process_tests {
             .unwrap();
         let pid = child.id() as i32;
 
-        let output = pipe_and_wait(child, b"hello").unwrap();
+        let output = pipe_and_wait(child, b"hello", Duration::from_secs(30)).unwrap();
 
         assert!(output.status.success());
         assert_eq!(output.stdout, b"hello");
         assert_reaped(pid);
+    }
+
+    /// A stuck ffmpeg stops reading, so the write blocks on a full pipe. The
+    /// deadline must still kill and reap it.
+    #[test]
+    fn pipe_and_wait_kills_child_that_stops_reading() {
+        let child = Command::new("sh")
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+
+        let started = Instant::now();
+        let data = vec![0u8; 4 * 1024 * 1024];
+        let error = pipe_and_wait(child, &data, Duration::from_millis(300)).unwrap_err();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(error.to_string().contains("did not finish"), "{error}");
+        assert_reaped(pid);
+    }
+
+    /// Input fully written, child never exits: the case left behind as an
+    /// orphan by a restart.
+    #[test]
+    fn pipe_and_wait_kills_child_that_never_exits() {
+        let child = Command::new("sh")
+            .args(["-c", "cat >/dev/null; sleep 30"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as i32;
+
+        let started = Instant::now();
+        let error = pipe_and_wait(child, b"hello", Duration::from_millis(300)).unwrap_err();
+
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(error.to_string().contains("did not finish"), "{error}");
+        assert_reaped(pid);
+    }
+
+    /// Output larger than a pipe buffer while input is still being written:
+    /// the reads must run alongside the write or both sides block.
+    #[test]
+    fn pipe_and_wait_large_echo() {
+        let child = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let data: Vec<u8> = (0..4 * 1024 * 1024).map(|i| i as u8).collect();
+        let output = pipe_and_wait(child, &data, Duration::from_secs(30)).unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, data);
+    }
+}
+
+#[cfg(test)]
+mod sanitize_tests {
+    use super::{encode_timeout, sanitize_pcm, write_audio_to_new_file};
+    use std::borrow::Cow;
+    use std::time::Duration;
+
+    #[test]
+    fn in_range_audio_is_borrowed() {
+        let audio = [0.0, 0.5, -0.5, 1.0, -1.0];
+        assert!(matches!(sanitize_pcm(&audio), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn out_of_range_samples_are_clamped_and_non_finite_zeroed() {
+        let audio = [0.25, 1e9, -2.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
+        assert_eq!(&*sanitize_pcm(&audio), &[0.25, 1.0, -1.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn timeout_grows_with_chunk_length() {
+        let thirty_s_16k_mono = 30 * 16_000 * 4;
+        assert_eq!(
+            encode_timeout(thirty_s_16k_mono, 16_000, 1),
+            Duration::from_secs(90)
+        );
+        assert_eq!(encode_timeout(0, 0, 0), Duration::from_secs(60));
+    }
+
+    /// The input that hung ffmpeg 9.1's AAC encoder forever: quiet audio with
+    /// a sample of 1e8 every quarter second. Must now encode promptly.
+    #[test]
+    fn spiky_chunk_encodes() {
+        if screenpipe_core::find_ffmpeg_path().is_none() {
+            eprintln!("ffmpeg unavailable; skipping encoding assertion");
+            return;
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let samples: Vec<f32> = (0..16_000 * 10)
+            .map(|i| {
+                if i % 4_000 == 0 {
+                    1e8
+                } else {
+                    (i as f32 * 440.0 * std::f32::consts::TAU / 16_000.0).sin() * 0.05
+                }
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let path = write_audio_to_new_file(
+            &samples,
+            16_000,
+            "Spiky (input)",
+            &dir.path().to_path_buf(),
+            None,
+        )
+        .expect("spiky chunk encodes");
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "took {:?}",
+            started.elapsed()
+        );
+        assert!(std::fs::metadata(path).expect("file").len() > 1_000);
     }
 }
